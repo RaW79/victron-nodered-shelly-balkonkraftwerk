@@ -1,0 +1,302 @@
+[
+    {
+        "id": "c43325d30e602f0d",
+        "type": "function",
+        "z": "4eacab1cec7fbe75",
+        "g": "ce560e2f782009ef",
+        "name": "log error",
+        "func": "node.warn(`PV Inverter (100) error: ${msg.error?.message || 'unknown'} @ ${new Date().toISOString()}`);\nreturn null;",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 420,
+        "y": 230,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "ea3d30389f36f80e",
+        "type": "group",
+        "z": "4eacab1cec7fbe75",
+        "name": "🔌 BKW Garage → Victron PV Inverter (103)",
+        "style": {
+            "label": true,
+            "label-position": "n",
+            "color": "#000000",
+            "fill": "#fdf6e3",
+            "stroke": "#657b83"
+        },
+        "nodes": [
+            "915dc56785c7743e"
+        ],
+        "x": 74,
+        "y": 39,
+        "w": 492,
+        "h": 82
+    },
+    {
+        "id": "915dc56785c7743e",
+        "type": "comment",
+        "z": "4eacab1cec7fbe75",
+        "g": "ea3d30389f36f80e",
+        "name": "BKW Garage – Shelly 1PM Mini → Victron PV Inverter (103)",
+        "info": "## Übersicht\n\nDieser Flow integriert das **Balkonkraftwerk in der Garage** als virtuelles\n`com.victronenergy.pvinverter/100` Gerät in das Victron-Ökosystem.\n\n### Hardware\n- **Shelly 1PM Mini Gen3** @ `192.168.7.154`\n- Einphasig angeschlossen an **L2**\n\n### Datenfluss\n1. **Init** (einmalig, 3s nach Start): L1 & L3 mit Defaults (0 W / 230 V / 0 A) belegen\n2. **Live** (alle 5s): Shelly-Werte mit Deadband-Filter auf L2 schreiben\n\n### DBus-Pfade\n| Pfad | Quelle | Update |\n|------|--------|--------|\n| `/Ac/L1/*` | Init (statisch) | 1× beim Start |\n| `/Ac/L2/Power` | Shelly | Δ ≥ 1 W |\n| `/Ac/L2/Voltage` | Shelly | Δ ≥ 3 V |\n| `/Ac/L2/Current` | Shelly | Δ ≥ 0.02 A |\n| `/Ac/L2/Energy/Forward` | Shelly | Δ ≥ 0.001 kWh |\n| `/Ac/L3/*` | Init (statisch) | 1× beim Start |\n| `/Ac/Power` | = L2/Power | gekoppelt |\n| `/Ac/Energy/Forward` | = L2/Energy | gekoppelt |\n\n### Designziele\n- Minimale DBus-Schreibzugriffe\n- Selbstdokumentierende Nodes\n- Robuste Fehlerbehandlung",
+        "x": 320,
+        "y": 80,
+        "wires": []
+    },
+    {
+        "id": "ce560e2f782009ef",
+        "type": "group",
+        "z": "4eacab1cec7fbe75",
+        "name": "▶ Live-Daten (Polling alle 5s · Shelly 1PM Mini · L2)",
+        "style": {
+            "label": true,
+            "color": "#1f3d4d",
+            "fill": "#e8f4ea",
+            "stroke": "#5a9c66"
+        },
+        "nodes": [
+            "09bd67aecf2e3950",
+            "a0d6c9289821a447",
+            "4a98d1b276cb93cf"
+        ],
+        "x": 74,
+        "y": 139,
+        "w": 522,
+        "h": 132
+    },
+    {
+        "id": "09bd67aecf2e3950",
+        "type": "shelly-gen2",
+        "z": "4eacab1cec7fbe75",
+        "g": "ce560e2f782009ef",
+        "hostname": "192.168.7.154",
+        "description": "shelly1pmminig3",
+        "mode": "polling",
+        "verbose": false,
+        "server": "",
+        "outputmode": "event",
+        "uploadretryinterval": "",
+        "pollinginterval": "5000",
+        "pollstatus": true,
+        "getstatusoncommand": false,
+        "devicetype": "S3SW-001P8EU",
+        "devicetypemustmatchexactly": false,
+        "captureblutooth": false,
+        "outputs": 1,
+        "x": 190,
+        "y": 180,
+        "wires": [
+            [
+                "a0d6c9289821a447"
+            ]
+        ]
+    },
+    {
+        "id": "a0d6c9289821a447",
+        "type": "function",
+        "z": "4eacab1cec7fbe75",
+        "g": "ce560e2f782009ef",
+        "name": "L2 deadband filter",
+        "func": "// ============================================================\n//   L2 Deadband Filter (mit Zero-Crossing-Bypass)\n// ------------------------------------------------------------\n//   Liest Shelly-Werte, vergleicht mit letztem gesendeten\n//   Stand und baut Multi-Value-Payload nur aus Feldern, die\n//   ihre Deadband überschritten haben.\n//\n//   Spezialfall: Wechsel zu/von exakt 0 wird IMMER geschrieben,\n//   damit langsam abklingende PV-Leistung sich nicht oberhalb\n//   der Deadband-Schwelle \"festsetzt\" und nachts ein Geist-\n//   Wert im DBus stehen bleibt.\n// ============================================================\n\nconst DEADBAND = {\n    power:   1,        // W\n    voltage: 3,        // V\n    current: 0.02,     // A\n    energy:  0.001     // kWh\n};\n\nlet s = msg.payload && msg.payload.switch0;\nif (!s) {\n    node.status({ fill: \"yellow\", shape: \"ring\", text: \"no switch0 in payload\" });\n    return null;\n}\n\n// --- Werte extrahieren --------------------------------------\nconst power   = s.apower * -1;            // Vorzeichen-Korrektur\nconst voltage = s.voltage;\nconst current = s.current;\nconst energy  = s.aenergy.total / 1000;   // Wh → kWh\n\n// --- Hilfsfunktion: Zero-Crossing-Erkennung ----------------\nfunction crossesZero(newVal, oldVal) {\n    if (oldVal === undefined) return false;\n    return (newVal === 0 && oldVal !== 0) || (newVal !== 0 && oldVal === 0);\n}\n\n// --- Mit letztem Stand vergleichen --------------------------\nlet last = flow.get('lastPvValues_102') || {};\nlet payload = {};\nlet updatedFields = [];\n\nif (last.power === undefined || \n    crossesZero(power, last.power) || \n    Math.abs(power - last.power) >= DEADBAND.power) {\n    payload[\"/Ac/L2/Power\"] = power;\n    payload[\"/Ac/Power\"]    = power;\n    last.power = power;\n    updatedFields.push(\"P\");\n}\n\nif (last.voltage === undefined || Math.abs(voltage - last.voltage) >= DEADBAND.voltage) {\n    payload[\"/Ac/L2/Voltage\"] = voltage;\n    last.voltage = voltage;\n    updatedFields.push(\"U\");\n}\n\nif (last.current === undefined || \n    crossesZero(current, last.current) || \n    Math.abs(current - last.current) >= DEADBAND.current) {\n    payload[\"/Ac/L2/Current\"] = current;\n    last.current = current;\n    updatedFields.push(\"I\");\n}\n\nif (last.energy === undefined || Math.abs(energy - last.energy) >= DEADBAND.energy) {\n    payload[\"/Ac/L2/Energy/Forward\"] = energy;\n    payload[\"/Ac/Energy/Forward\"]    = energy;\n    last.energy = energy;\n    updatedFields.push(\"E\");\n}\n\nif (updatedFields.length === 0) {\n    node.status({\n        fill: \"grey\",\n        shape: \"ring\",\n        text: `idle · ${power.toFixed(1)}W ${voltage.toFixed(0)}V`\n    });\n    return null;\n}\n\nflow.set('lastPvValues_102', last);\n\nnode.status({\n    fill: \"green\",\n    shape: \"dot\",\n    text: `→ [${updatedFields.join(\" \")}] · ${power.toFixed(1)}W`\n});\n\nreturn { payload: payload };",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 480,
+        "y": 180,
+        "wires": [
+            [
+                "428db88edbdf9b97"
+            ]
+        ]
+    },
+    {
+        "id": "4a98d1b276cb93cf",
+        "type": "catch",
+        "z": "4eacab1cec7fbe75",
+        "g": "ce560e2f782009ef",
+        "name": "catch Shelly errors",
+        "scope": [
+            "09bd67aecf2e3950",
+            "a0d6c9289821a447"
+        ],
+        "uncaught": false,
+        "x": 210,
+        "y": 230,
+        "wires": [
+            [
+                "c43325d30e602f0d"
+            ]
+        ]
+    },
+    {
+        "id": "344166762fbb145e",
+        "type": "group",
+        "z": "4eacab1cec7fbe75",
+        "name": "⚡ Init – L1 & L3 Defaults beim Start (Shelly hängt nur auf L2)",
+        "style": {
+            "label": true,
+            "color": "#1f3d4d",
+            "fill": "#fef3e8",
+            "stroke": "#d49a4a"
+        },
+        "nodes": [
+            "12489e1066732d54",
+            "4e3785d470ddaff7",
+            "51e6d6b68423df11"
+        ],
+        "x": 74,
+        "y": 299,
+        "w": 572,
+        "h": 132
+    },
+    {
+        "id": "12489e1066732d54",
+        "type": "inject",
+        "z": "4eacab1cec7fbe75",
+        "g": "344166762fbb145e",
+        "name": "auto · once @ startup +3s",
+        "props": [
+            {
+                "p": "trigger",
+                "v": "startup",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": true,
+        "onceDelay": "3",
+        "topic": "",
+        "x": 230,
+        "y": 340,
+        "wires": [
+            [
+                "4e3785d470ddaff7"
+            ]
+        ]
+    },
+    {
+        "id": "4e3785d470ddaff7",
+        "type": "function",
+        "z": "4eacab1cec7fbe75",
+        "g": "344166762fbb145e",
+        "name": "L1 & L3 defaults",
+        "func": "// ============================================================\n//   L1 & L3 Defaults\n// ------------------------------------------------------------\n//   Shelly hängt einphasig auf L2. Damit das virtual\n//   pvinverter-Device saubere Werte für alle 3 Phasen\n//   liefert, werden L1 und L3 hier einmalig (oder manuell)\n//   mit Defaults belegt.\n//\n//   Multi-Value-Payload → 1 DBus-Batch-Write statt 6 einzelne.\n// ============================================================\n\nconst trigger = msg.trigger || \"unknown\";\n\nconst payload = {\n    \"/Ac/L1/Power\":   0,\n    \"/Ac/L1/Voltage\": 230,\n    \"/Ac/L1/Current\": 0,\n    \"/Ac/L3/Power\":   0,\n    \"/Ac/L3/Voltage\": 230,\n    \"/Ac/L3/Current\": 0\n};\n\n// Variante kompakt: \"startup · 20.05. 14:23\"\nconst d = new Date();\nconst stamp = `${String(d.getDate()).padStart(2,'0')}.${String(d.getMonth()+1).padStart(2,'0')}. ${d.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})}`;\n\nnode.status({\n    fill: \"blue\",\n    shape: \"dot\",\n    text: `${trigger} · ${stamp}`\n});\n\nreturn { payload: payload };\n",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 540,
+        "y": 365,
+        "wires": [
+            [
+                "428db88edbdf9b97"
+            ]
+        ]
+    },
+    {
+        "id": "51e6d6b68423df11",
+        "type": "inject",
+        "z": "4eacab1cec7fbe75",
+        "g": "344166762fbb145e",
+        "name": "manual · re-init defaults",
+        "props": [
+            {
+                "p": "trigger",
+                "v": "manual",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": "",
+        "topic": "",
+        "x": 230,
+        "y": 390,
+        "wires": [
+            [
+                "4e3785d470ddaff7"
+            ]
+        ]
+    },
+    {
+        "id": "131d6a1744361de9",
+        "type": "group",
+        "z": "4eacab1cec7fbe75",
+        "name": "📡 Virtuelles DBus-Gerät",
+        "style": {
+            "label": true,
+            "color": "#1f3d4d",
+            "fill": "#eaf0f6",
+            "stroke": "#4a78a6"
+        },
+        "nodes": [
+            "428db88edbdf9b97"
+        ],
+        "x": 734,
+        "y": 219,
+        "w": 252,
+        "h": 82
+    },
+    {
+        "id": "428db88edbdf9b97",
+        "type": "victron-virtual",
+        "z": "4eacab1cec7fbe75",
+        "g": "131d6a1744361de9",
+        "name": "virt. PV Inverter (103)",
+        "outputs": 1,
+        "device": "pvinverter",
+        "default_values": false,
+        "enable_s2support": false,
+        "battery_capacity": 25,
+        "include_battery_temperature": false,
+        "battery_voltage_custom": "",
+        "include_engine_hours": false,
+        "include_starter_voltage": false,
+        "include_history_energy": false,
+        "grid_nrofphases": 1,
+        "include_motor_temp": false,
+        "include_controller_temp": false,
+        "include_coolant_temp": false,
+        "include_motor_rpm": true,
+        "include_motor_direction": true,
+        "position": "0",
+        "pvinverter_nrofphases": "3",
+        "fluid_type": 0,
+        "include_tank_battery": false,
+        "include_tank_temperature": false,
+        "tank_battery_voltage": 3.3,
+        "tank_capacity": 0.2,
+        "temperature_type": 2,
+        "include_humidity": false,
+        "include_pressure": false,
+        "include_temp_battery": false,
+        "temp_battery_voltage": 3.3,
+        "x": 860,
+        "y": 260,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "d78c907c77d9e01b",
+        "type": "global-config",
+        "env": [],
+        "modules": {
+            "node-red-contrib-shelly": "11.11.2",
+            "@victronenergy/node-red-contrib-victron": "1.6.64"
+        }
+    }
+]
